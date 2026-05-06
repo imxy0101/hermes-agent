@@ -387,6 +387,21 @@ DEFAULT_CONFIG = {
     "model": "",
     "providers": {},
     "fallback_providers": [],
+    "fallback_policy": {
+        "enabled": True,
+        "paid_fallback_mode": "off",
+        "direct_max_tokens": 10000,
+        "paid_direct_max_tokens": 5000,
+        "compact_above_tokens": 10000,
+        "paid_compact_above_tokens": 5000,
+        "deny_raw_above_tokens": 30000,
+        "deny_above_tokens": 150000,
+        "paid_provider_patterns": ["payg", "gpt-5", "gpt-5.5", "claude-opus"],
+        "preflight_probe": True,
+        "probe_max_tokens": 5,
+        "probe_timeout_seconds": 10,
+        "circuit_breaker": True,
+    },
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],
     "agent": {
@@ -2696,7 +2711,7 @@ def check_config_version() -> Tuple[int, int]:
 # Fields that are valid at root level of config.yaml
 _KNOWN_ROOT_KEYS = {
     "_config_version", "model", "providers", "fallback_model",
-    "fallback_providers", "credential_pool_strategies", "toolsets",
+    "fallback_providers", "fallback_policy", "credential_pool_strategies", "toolsets",
     "agent", "terminal", "display", "compression", "delegation",
     "auxiliary", "custom_providers", "context", "memory", "gateway",
     "sessions",

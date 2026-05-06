@@ -129,6 +129,7 @@ from tools.browser_tool import cleanup_browser
 from agent.memory_manager import StreamingContextScrubber, build_memory_context_block, sanitize_context
 from agent.retry_utils import jittered_backoff
 from agent.error_classifier import classify_api_error, FailoverReason
+from agent.fallback_policy import should_attempt_fallback
 from agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY, PLATFORM_HINTS,
     MEMORY_GUIDANCE, SESSION_SEARCH_GUIDANCE, SKILLS_GUIDANCE,
@@ -943,6 +944,7 @@ class AIAgent:
         parent_session_id: str = None,
         iteration_budget: "IterationBudget" = None,
         fallback_model: Dict[str, Any] = None,
+        fallback_policy: Dict[str, Any] = None,
         credential_pool=None,
         checkpoints_enabled: bool = False,
         checkpoint_max_snapshots: int = 50,
@@ -1526,6 +1528,20 @@ class AIAgent:
             self._fallback_chain = []
         self._fallback_index = 0
         self._fallback_activated = False
+        if fallback_policy is None:
+            try:
+                import yaml as _yaml
+                _fallback_cfg_path = _hermes_home / "config.yaml"
+                if _fallback_cfg_path.exists():
+                    with open(_fallback_cfg_path, encoding="utf-8") as _f:
+                        _raw_fallback_cfg = _yaml.safe_load(_f) or {}
+                    fallback_policy = _raw_fallback_cfg.get("fallback_policy") or {}
+                else:
+                    fallback_policy = {}
+            except Exception:
+                fallback_policy = {}
+        self._fallback_policy = dict(fallback_policy or {})
+        self._fallback_circuit_reason = None
         # Legacy attribute kept for backward compat (tests, external callers)
         self._fallback_model = self._fallback_chain[0] if self._fallback_chain else None
         if self._fallback_chain and not self.quiet_mode:
@@ -7402,7 +7418,94 @@ class AIAgent:
 
     # ── Provider fallback ──────────────────────────────────────────────────
 
-    def _try_activate_fallback(self, reason: "FailoverReason | None" = None) -> bool:
+    def _fallback_policy_enabled(self) -> bool:
+        policy = getattr(self, "_fallback_policy", None)
+        return isinstance(policy, dict) and bool(policy) and policy.get("enabled", True) is not False
+
+    def _fallback_policy_decision(
+        self,
+        fb_provider: str,
+        approx_tokens: int,
+    ) -> dict:
+        policy = getattr(self, "_fallback_policy", {}) or {}
+        if not self._fallback_policy_enabled():
+            return {"allow": True, "reason": "fallback policy not configured", "action": "direct"}
+        try:
+            return should_attempt_fallback(
+                fb_provider,
+                approx_tokens,
+                policy,
+                circuit_reason=getattr(self, "_fallback_circuit_reason", None),
+            )
+        except Exception as exc:
+            logging.warning("Fallback policy check failed; allowing fallback: %s", exc)
+            return {"allow": True, "reason": "policy check failed open", "action": "direct"}
+
+    def _maybe_compact_for_fallback(
+        self,
+        messages: Optional[List[Dict[str, Any]]],
+        system_message: Optional[str],
+        approx_tokens: int,
+        task_id: str,
+    ) -> None:
+        if not messages:
+            return
+        try:
+            original_len = len(messages)
+            compressed, _system = self._compress_context(
+                messages,
+                system_message,
+                approx_tokens=approx_tokens,
+                task_id=task_id or "default",
+            )
+            if isinstance(compressed, list) and compressed:
+                messages[:] = compressed
+                self._emit_status(
+                    f"🗜️ Fallback policy compacted context: "
+                    f"{original_len} → {len(messages)} messages"
+                )
+        except Exception as exc:
+            logging.warning("Fallback policy compaction failed; allowing fallback: %s", exc)
+
+    def _probe_fallback_provider(
+        self,
+        client: Any,
+        fb_provider: str,
+        fb_model: str,
+    ) -> bool:
+        policy = getattr(self, "_fallback_policy", {}) or {}
+        if not self._fallback_policy_enabled() or not policy.get("preflight_probe", True):
+            return True
+        try:
+            probe_max_tokens = int(policy.get("probe_max_tokens", 5))
+            probe_timeout = int(policy.get("probe_timeout_seconds", 10))
+        except Exception as exc:
+            logging.warning("Fallback probe policy parsing failed; allowing fallback: %s", exc)
+            return True
+        try:
+            client.chat.completions.create(
+                model=fb_model,
+                messages=[{"role": "user", "content": "Reply OK"}],
+                max_tokens=probe_max_tokens,
+                timeout=probe_timeout,
+            )
+            return True
+        except Exception as exc:
+            reason = f"{fb_provider} probe failed: {self._summarize_api_error(exc)}"
+            self._fallback_circuit_reason = reason
+            logging.warning("Fallback preflight probe failed for %s/%s: %s", fb_provider, fb_model, exc)
+            self._emit_status(f"⚠️ Fallback probe failed for {fb_provider}; trying next provider...")
+            return False
+
+    def _try_activate_fallback(
+        self,
+        reason: "FailoverReason | None" = None,
+        *,
+        approx_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
+        system_message: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> bool:
         """Switch to the next fallback model/provider in the chain.
 
         Called when the current model is failing after retries.  Swaps the
@@ -7431,7 +7534,13 @@ class AIAgent:
         fb_provider = (fb.get("provider") or "").strip().lower()
         fb_model = (fb.get("model") or "").strip()
         if not fb_provider or not fb_model:
-            return self._try_activate_fallback()  # skip invalid, try next
+            return self._try_activate_fallback(
+                reason=reason,
+                approx_tokens=approx_tokens,
+                messages=messages,
+                system_message=system_message,
+                task_id=task_id,
+            )  # skip invalid, try next
 
         # Use centralized router for client construction.
         # raw_codex=True because the main agent needs direct responses.stream()
@@ -7460,7 +7569,13 @@ class AIAgent:
                 logging.warning(
                     "Fallback to %s failed: provider not configured",
                     fb_provider)
-                return self._try_activate_fallback()  # try next in chain
+                return self._try_activate_fallback(
+                    reason=reason,
+                    approx_tokens=approx_tokens,
+                    messages=messages,
+                    system_message=system_message,
+                    task_id=task_id,
+                )  # try next in chain
             try:
                 from hermes_cli.model_normalize import normalize_model_for_provider
 
@@ -7495,6 +7610,45 @@ class AIAgent:
                 and base_url_host_matches(fb_base_url, "amazonaws.com")
             ):
                 fb_api_mode = "bedrock_converse"
+
+            if approx_tokens is None:
+                try:
+                    approx_tokens = estimate_messages_tokens_rough(messages or getattr(self, "_session_messages", []) or [])
+                except Exception:
+                    approx_tokens = 0
+            decision = self._fallback_policy_decision(fb_provider, int(approx_tokens or 0))
+            if not decision.get("allow", True):
+                logging.warning(
+                    "Fallback denied by policy for %s/%s: %s",
+                    fb_provider, fb_model, decision.get("reason", "unknown"),
+                )
+                if decision.get("reason") == "circuit breaker active":
+                    return False
+                return self._try_activate_fallback(
+                    reason=reason,
+                    approx_tokens=approx_tokens,
+                    messages=messages,
+                    system_message=system_message,
+                    task_id=task_id,
+                )
+            if decision.get("action") == "compact":
+                self._maybe_compact_for_fallback(
+                    messages,
+                    system_message,
+                    int(approx_tokens or 0),
+                    task_id or getattr(self, "_current_task_id", None) or "default",
+                )
+
+            if not self._probe_fallback_provider(fb_client, fb_provider, fb_model):
+                if (getattr(self, "_fallback_policy", {}) or {}).get("circuit_breaker", True):
+                    return False
+                return self._try_activate_fallback(
+                    reason=reason,
+                    approx_tokens=approx_tokens,
+                    messages=messages,
+                    system_message=system_message,
+                    task_id=task_id,
+                )
 
             old_model = self.model
             self.model = fb_model
@@ -7596,7 +7750,13 @@ class AIAgent:
             return True
         except Exception as e:
             logging.error("Failed to activate fallback %s: %s", fb_model, e)
-            return self._try_activate_fallback()  # try next in chain
+            return self._try_activate_fallback(
+                reason=reason,
+                approx_tokens=approx_tokens,
+                messages=messages,
+                system_message=system_message,
+                task_id=task_id,
+            )  # try next in chain
 
     # ── Per-turn primary restoration ─────────────────────────────────────
 
@@ -7667,6 +7827,7 @@ class AIAgent:
             # ── Reset fallback chain for the new turn ──
             self._fallback_activated = False
             self._fallback_index = 0
+            self._fallback_circuit_reason = None
 
             logging.info(
                 "Primary runtime restored for new turn: %s (%s)",
@@ -10853,7 +11014,12 @@ class AIAgent:
                                 force=True,
                             )
                             self._emit_status(f"⏳ {_nous_msg}")
-                            if self._try_activate_fallback():
+                            if self._try_activate_fallback(
+                                approx_tokens=approx_tokens,
+                                messages=messages,
+                                system_message=system_message,
+                                task_id=effective_task_id,
+                            ):
                                 retry_count = 0
                                 compression_attempts = 0
                                 primary_recovery_attempted = False
@@ -11075,7 +11241,12 @@ class AIAgent:
                         # rather than retrying with extended backoff.
                         if self._fallback_index < len(self._fallback_chain):
                             self._emit_status("⚠️ Empty/malformed response — switching to fallback...")
-                        if self._try_activate_fallback():
+                        if self._try_activate_fallback(
+                            approx_tokens=approx_tokens,
+                            messages=messages,
+                            system_message=system_message,
+                            task_id=effective_task_id,
+                        ):
                             retry_count = 0
                             compression_attempts = 0
                             primary_recovery_attempted = False
@@ -11145,7 +11316,12 @@ class AIAgent:
                         if retry_count >= max_retries:
                             # Try fallback before giving up
                             self._emit_status(f"⚠️ Max retries ({max_retries}) for invalid responses — trying fallback...")
-                            if self._try_activate_fallback():
+                            if self._try_activate_fallback(
+                                approx_tokens=approx_tokens,
+                                messages=messages,
+                                system_message=system_message,
+                                task_id=effective_task_id,
+                            ):
                                 retry_count = 0
                                 compression_attempts = 0
                                 primary_recovery_attempted = False
@@ -12064,7 +12240,13 @@ class AIAgent:
                         )
                         if not pool_may_recover:
                             self._emit_status("⚠️ Rate limited — switching to fallback provider...")
-                            if self._try_activate_fallback(reason=classified.reason):
+                            if self._try_activate_fallback(
+                                reason=classified.reason,
+                                approx_tokens=approx_tokens,
+                                messages=messages,
+                                system_message=system_message,
+                                task_id=effective_task_id,
+                            ):
                                 retry_count = 0
                                 compression_attempts = 0
                                 primary_recovery_attempted = False
@@ -12392,7 +12574,12 @@ class AIAgent:
                         # Try fallback before aborting — a different provider
                         # may not have the same issue (rate limit, auth, etc.)
                         self._emit_status(f"⚠️ Non-retryable error (HTTP {status_code}) — trying fallback...")
-                        if self._try_activate_fallback():
+                        if self._try_activate_fallback(
+                            approx_tokens=approx_tokens,
+                            messages=messages,
+                            system_message=system_message,
+                            task_id=effective_task_id,
+                        ):
                             retry_count = 0
                             compression_attempts = 0
                             primary_recovery_attempted = False
@@ -12459,7 +12646,12 @@ class AIAgent:
                             continue
                         # Try fallback before giving up entirely
                         self._emit_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
-                        if self._try_activate_fallback():
+                        if self._try_activate_fallback(
+                            approx_tokens=approx_tokens,
+                            messages=messages,
+                            system_message=system_message,
+                            task_id=effective_task_id,
+                        ):
                             retry_count = 0
                             compression_attempts = 0
                             primary_recovery_attempted = False
@@ -13277,7 +13469,12 @@ class AIAgent:
                                 "⚠️ Model returning empty responses — "
                                 "switching to fallback provider..."
                             )
-                            if self._try_activate_fallback():
+                            if self._try_activate_fallback(
+                                approx_tokens=approx_tokens,
+                                messages=messages,
+                                system_message=system_message,
+                                task_id=effective_task_id,
+                            ):
                                 self._empty_content_retries = 0
                                 self._emit_status(
                                     f"↻ Switched to fallback: {self.model} "

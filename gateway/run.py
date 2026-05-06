@@ -846,6 +846,7 @@ class GatewayRunner:
         self._restart_drain_timeout = self._load_restart_drain_timeout()
         self._provider_routing = self._load_provider_routing()
         self._fallback_model = self._load_fallback_model()
+        self._fallback_policy = self._load_fallback_policy()
 
         # Wire process registry into session store for reset protection
         from tools.process_registry import process_registry
@@ -1856,6 +1857,22 @@ class GatewayRunner:
                 fb = cfg.get("fallback_providers") or cfg.get("fallback_model") or None
                 if fb:
                     return fb
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _load_fallback_policy() -> dict | None:
+        """Load the explicit fallback policy from config.yaml."""
+        try:
+            import yaml as _y
+            cfg_path = _hermes_home / "config.yaml"
+            if cfg_path.exists():
+                with open(cfg_path, encoding="utf-8") as _f:
+                    cfg = _y.safe_load(_f) or {}
+                policy = cfg.get("fallback_policy")
+                if isinstance(policy, dict):
+                    return policy
         except Exception:
             pass
         return None
@@ -7516,6 +7533,7 @@ class GatewayRunner:
                     thread_id=source.thread_id,
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
+                    fallback_policy=self._fallback_policy,
                 )
                 try:
                     return agent.run_conversation(
@@ -11288,6 +11306,7 @@ class GatewayRunner:
                     gateway_session_key=session_key,
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
+                    fallback_policy=self._fallback_policy,
                 )
                 if _cache_lock and _cache is not None:
                     with _cache_lock:
